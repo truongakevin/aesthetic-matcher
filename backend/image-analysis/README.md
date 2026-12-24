@@ -25,15 +25,13 @@ See `.env.example` for the supported limits and defaults.
 ## Feedback delivery
 
 `POST /image-analysis/am/feedback` accepts the small feedback form on the
-matcher page. Valid submissions are written as notes to the configured Kevin
-Index folder, then an email notification is sent to Kevin. The route does not
-store uploaded images or matcher results.
+matcher page and delivers submissions by email only. No uploaded images or
+matcher results are stored by this route. If SMTP fails, the endpoint returns
+503 so the visitor can retry.
 
-The production environment must provide `KEVIN_INDEX_API_URL`,
-`FEEDBACK_EMAIL_USER`, `FEEDBACK_EMAIL_PASSWORD`, and `FEEDBACK_EMAIL_TO`.
-The endpoint rejects requests until all delivery settings are present. A
-honeypot, request validation, idempotency keys, and a per-address rate limit
-reduce accidental duplicates and basic form spam.
+Set `FEEDBACK_EMAIL_USER`, `FEEDBACK_EMAIL_PASSWORD`, and `FEEDBACK_EMAIL_TO`
+in the Linux environment file. The form uses a honeypot, input validation,
+and a per-address rate limit.
 
 ## Wiki catalog refresh
 

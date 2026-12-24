@@ -43,13 +43,11 @@ inference:
 Browser
   -> Nginx
   -> image-analysis feedback endpoint
-      -> Kevin Index private API (Inbox note)
-      -> Gmail SMTP (notification)
+      -> Gmail SMTP
 ```
 
-Kevin Index and email credentials remain in the centralized Linux environment
-file. The browser never receives either credential and cannot reach Kevin Index
-directly.
+The service reads SMTP credentials from the centralized Linux environment file.
+The browser receives a success response after SMTP accepts a valid submission.
 
 ## Legacy client
 

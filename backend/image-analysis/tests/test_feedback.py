@@ -1,8 +1,7 @@
-import json
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 from flask import Flask
 
@@ -25,14 +24,12 @@ class FeedbackEndpointTests(unittest.TestCase):
         }
 
     @patch.object(feedback, "send_feedback_email")
-    @patch.object(feedback, "create_index_item", return_value={"id": "feedback-item"})
     @patch.object(feedback, "configured", return_value=True)
-    def test_valid_feedback_is_saved_and_emailed(self, _configured, create_item, send_email):
+    def test_valid_feedback_is_emailed(self, _configured, send_email):
         response = self.client.post("/image-analysis/am/feedback", json=self.payload)
 
         self.assertEqual(response.status_code, 201)
         self.assertEqual(response.get_json(), {"ok": True, "emailSent": True})
-        create_item.assert_called_once()
         send_email.assert_called_once()
 
     @patch.object(
@@ -40,37 +37,34 @@ class FeedbackEndpointTests(unittest.TestCase):
         "send_feedback_email",
         side_effect=feedback.FeedbackDeliveryError("email failed"),
     )
-    @patch.object(feedback, "create_index_item", return_value={"id": "feedback-item"})
     @patch.object(feedback, "configured", return_value=True)
-    def test_email_failure_preserves_saved_feedback(
+    def test_email_failure_allows_retry(
         self,
         _configured,
-        create_item,
         _send_email,
     ):
         response = self.client.post("/image-analysis/am/feedback", json=self.payload)
 
-        self.assertEqual(response.status_code, 201)
-        self.assertEqual(response.get_json(), {"ok": True, "emailSent": False})
-        create_item.assert_called_once()
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("try again", response.get_json()["error"])
 
-    @patch.object(feedback, "create_index_item")
+    @patch.object(feedback, "send_feedback_email")
     @patch.object(feedback, "configured", return_value=True)
-    def test_honeypot_returns_success_without_delivery(self, _configured, create_item):
+    def test_honeypot_returns_success_without_delivery(self, _configured, send_email):
         payload = {**self.payload, "website": "spam.example"}
         response = self.client.post("/image-analysis/am/feedback", json=payload)
 
         self.assertEqual(response.status_code, 201)
         self.assertEqual(response.get_json(), {"ok": True})
-        create_item.assert_not_called()
+        send_email.assert_not_called()
 
-    @patch.object(feedback, "create_index_item")
+    @patch.object(feedback, "send_feedback_email")
     @patch.object(feedback, "configured", return_value=False)
-    def test_missing_configuration_fails_before_saving(self, _configured, create_item):
+    def test_missing_configuration_fails_before_delivery(self, _configured, send_email):
         response = self.client.post("/image-analysis/am/feedback", json=self.payload)
 
         self.assertEqual(response.status_code, 503)
-        create_item.assert_not_called()
+        send_email.assert_not_called()
 
     def test_empty_feedback_is_rejected(self):
         response = self.client.post(
@@ -82,9 +76,8 @@ class FeedbackEndpointTests(unittest.TestCase):
         self.assertIn("Write a message", response.get_json()["error"])
 
     @patch.object(feedback, "send_feedback_email")
-    @patch.object(feedback, "create_index_item", return_value={"id": "feedback-item"})
     @patch.object(feedback, "configured", return_value=True)
-    def test_rate_limit_rejects_sixth_message(self, _configured, _create_item, _send_email):
+    def test_rate_limit_rejects_sixth_message(self, _configured, _send_email):
         for index in range(5):
             payload = {
                 **self.payload,
@@ -111,24 +104,6 @@ class FeedbackDeliveryTests(unittest.TestCase):
             "idempotency_key": "e3157a69-a264-4bb3-8495-cc818b19c620",
         }
 
-    @patch.object(feedback, "KEVIN_INDEX_API_URL", "http://index.test/api/v1")
-    @patch.object(feedback, "urlopen")
-    def test_index_request_targets_inbox_with_provenance(self, urlopen):
-        response = MagicMock()
-        response.read.return_value = b'{"id":"feedback-item"}'
-        urlopen.return_value.__enter__.return_value = response
-
-        item = feedback.create_index_item(self.payload, "2026-09-08T17:00:00+00:00")
-
-        self.assertEqual(item["id"], "feedback-item")
-        index_request = urlopen.call_args.args[0]
-        body = json.loads(index_request.data)
-        self.assertEqual(index_request.full_url, "http://index.test/api/v1/items")
-        self.assertEqual(body["folderId"], "scratch")
-        self.assertEqual(body["source"], "aesthetic-matcher-feedback")
-        self.assertEqual(index_request.headers["X-actor-id"], "aesthetic-matcher")
-        self.assertTrue(index_request.headers["Idempotency-key"].startswith("aesthetic-matcher-feedback-"))
-
     @patch.object(feedback, "FEEDBACK_EMAIL_USER", "sender@example.com")
     @patch.object(feedback, "FEEDBACK_EMAIL_PASSWORD", "app-password")
     @patch.object(feedback, "FEEDBACK_EMAIL_TO", "kevin@example.com")
@@ -139,14 +114,15 @@ class FeedbackDeliveryTests(unittest.TestCase):
         feedback.send_feedback_email(
             self.payload,
             "2026-09-08T17:00:00+00:00",
-            {"id": "feedback-item"},
         )
 
         smtp.login.assert_called_once_with("sender@example.com", "app-password")
         sent_message = smtp.send_message.call_args.args[0]
         self.assertEqual(sent_message["To"], "kevin@example.com")
         self.assertEqual(sent_message["Reply-To"], "visitor@example.com")
-        self.assertIn("feedback-item", sent_message.get_content())
+        self.assertIn(self.payload["message"], sent_message.get_content())
+        self.assertIn(self.payload["page_url"], sent_message.get_content())
+        self.assertNotIn("Kevin Index", sent_message.get_content())
 
 
 if __name__ == "__main__":

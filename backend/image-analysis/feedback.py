@@ -1,4 +1,3 @@
-import json
 import logging
 import os
 import smtplib
@@ -7,9 +6,7 @@ from collections import defaultdict, deque
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from threading import Lock
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from dotenv import load_dotenv
 from flask import Blueprint, jsonify, request
@@ -20,8 +17,6 @@ load_dotenv()
 logger = logging.getLogger(__name__)
 feedback_blueprint = Blueprint("feedback", __name__)
 
-KEVIN_INDEX_API_URL = os.getenv("KEVIN_INDEX_API_URL", "").rstrip("/")
-KEVIN_INDEX_FOLDER_ID = os.getenv("KEVIN_INDEX_FOLDER_ID", "scratch")
 FEEDBACK_SMTP_HOST = os.getenv("FEEDBACK_SMTP_HOST", "smtp.gmail.com")
 FEEDBACK_SMTP_PORT = int(os.getenv("FEEDBACK_SMTP_PORT", "465"))
 FEEDBACK_EMAIL_USER = os.getenv("FEEDBACK_EMAIL_USER", "")
@@ -48,7 +43,6 @@ def feedback_error(message, status):
 
 def configured():
     return all((
-        KEVIN_INDEX_API_URL,
         FEEDBACK_EMAIL_USER,
         FEEDBACK_EMAIL_PASSWORD,
         FEEDBACK_EMAIL_TO,
@@ -102,60 +96,10 @@ def validated_payload():
         "message": message,
         "email": email,
         "page_url": page_url,
-        "idempotency_key": idempotency_key,
     }
 
 
-def feedback_title(message):
-    compact = " ".join(message.split())
-    excerpt = compact[:72].rstrip()
-    if len(compact) > len(excerpt):
-        excerpt += "..."
-    return f"Aesthetic Matcher feedback: {excerpt}"
-
-
-def create_index_item(payload, submitted_at):
-    contact = payload["email"] or "Not provided"
-    page = payload["page_url"] or "Not provided"
-    content = (
-        f"{payload['message']}\n\n"
-        f"Submitted: {submitted_at}\n"
-        f"Contact email: {contact}\n"
-        f"Page: {page}"
-    )
-    body = {
-        "kind": "note",
-        "folderId": KEVIN_INDEX_FOLDER_ID,
-        "title": feedback_title(payload["message"]),
-        "blocks": [{"id": f"block-{uuid4()}", "type": "text", "text": content}],
-        "source": "aesthetic-matcher-feedback",
-        "feedback": {
-            "submittedAt": submitted_at,
-            "contactEmail": payload["email"] or None,
-            "pageUrl": payload["page_url"] or None,
-        },
-    }
-    encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
-    index_request = Request(
-        f"{KEVIN_INDEX_API_URL}/items",
-        data=encoded,
-        method="POST",
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "Idempotency-Key": f"aesthetic-matcher-feedback-{payload['idempotency_key']}",
-            "X-Actor-Type": "integration",
-            "X-Actor-ID": "aesthetic-matcher",
-        },
-    )
-    try:
-        with urlopen(index_request, timeout=15) as response:
-            return json.loads(response.read())
-    except (HTTPError, URLError, TimeoutError, ValueError) as error:
-        raise FeedbackDeliveryError("Kevin Index did not accept the feedback.") from error
-
-
-def send_feedback_email(payload, submitted_at, item):
+def send_feedback_email(payload, submitted_at):
     message = EmailMessage()
     message["From"] = FEEDBACK_EMAIL_USER
     message["To"] = FEEDBACK_EMAIL_TO
@@ -167,8 +111,6 @@ def send_feedback_email(payload, submitted_at, item):
         f"Submitted: {submitted_at}\n"
         f"Contact email: {payload['email'] or 'Not provided'}\n"
         f"Page: {payload['page_url'] or 'Not provided'}\n"
-        f"Kevin Index item: {item.get('id', 'unknown')}\n"
-        f"Kevin Index: http://10.0.0.153:3010/index"
     )
     try:
         with smtplib.SMTP_SSL(FEEDBACK_SMTP_HOST, FEEDBACK_SMTP_PORT, timeout=15) as smtp:
@@ -188,23 +130,16 @@ def submit_feedback():
     if payload is None:
         return jsonify({"ok": True}), 201
     if not configured():
-        logger.error("Feedback endpoint is missing Kevin Index or email configuration")
+        logger.error("Feedback endpoint is missing email configuration")
         return feedback_error("Feedback is unavailable right now. Please try again later.", 503)
     if not consume_rate_limit(client_address()):
         return feedback_error("Too many messages were sent from this connection. Please try again later.", 429)
 
     submitted_at = datetime.now(timezone.utc).isoformat()
     try:
-        item = create_index_item(payload, submitted_at)
+        send_feedback_email(payload, submitted_at)
     except FeedbackDeliveryError:
-        logger.exception("Could not save Aesthetic Matcher feedback to Kevin Index")
-        return feedback_error("Feedback could not be saved right now. Please try again later.", 503)
+        logger.exception("Could not email Aesthetic Matcher feedback")
+        return feedback_error("Feedback could not be sent right now. Please try again later.", 503)
 
-    email_sent = True
-    try:
-        send_feedback_email(payload, submitted_at, item)
-    except FeedbackDeliveryError:
-        email_sent = False
-        logger.exception("Feedback was saved to Kevin Index but its email notification failed")
-
-    return jsonify({"ok": True, "emailSent": email_sent}), 201
+    return jsonify({"ok": True, "emailSent": True}), 201
